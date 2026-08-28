@@ -32,6 +32,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+        env:
+          VITE_HUB_API_BASE_URL: https://iosca-api.sparked.network
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
