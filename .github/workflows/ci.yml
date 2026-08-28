@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    paths:
+      - 'backend/**'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Syntax-check every backend module
+        run: |
+          python - <<'PY'
+          import ast
+          from pathlib import Path
+          failed = []
+          for path in Path("app").rglob("*.py"):
+              try:
+                  ast.parse(path.read_text(encoding="utf-8-sig"))
+              except SyntaxError as e:
+                  failed.append((path, e))
+          for path, e in failed:
+              print(f"::error file={path}::{e}")
+          if failed:
+              raise SystemExit(f"{len(failed)} file(s) failed to parse")
+          print(f"Checked {sum(1 for _ in Path('app').rglob('*.py'))} files, all OK")
+          PY
+      - name: Confirm the FastAPI app actually imports
+        env:
+          HUB_SESSION_SECRET: ci-placeholder-secret
+          SUPABASE_DB_URL: postgresql://user:pass@localhost:5432/db
+        run: python -c "from app import main; print('main.py imported OK:', main.app)"
+      - name: Run backend test suite
+        run: python -m pytest tests/ -v
