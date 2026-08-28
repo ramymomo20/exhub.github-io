@@ -7,7 +7,9 @@ const DEFAULT_PAGE_SIZE = 200
 const TEAM_PAGE_SIZE = 250
 const MAX_PAGINATION_PAGES = 50
 const API_RESPONSE_CACHE_TTL_MS = 2 * 60 * 1000
-const BOOTSTRAP_REFRESH_INTERVAL_MS = 30 * 1000
+const BOOTSTRAP_STALE_AFTER_MS = 2 * 60 * 1000
+const BOOTSTRAP_FALLBACK_REFRESH_INTERVAL_MS = 5 * 60 * 1000
+const LIVE_REFRESH_DEBOUNCE_MS = 1500
 const API_RESPONSE_CACHE_PREFIX = 'iosca-hub-response:v2:'
 
 let bootstrapPromise = null
@@ -280,14 +282,6 @@ async function fetchJsonOrDefault(path, fallbackValue) {
   return data
 }
 
-async function fetchJsonSettled(path, fallbackValue = []) {
-  try {
-    return await fetchJson(path)
-  } catch (error) {
-    return { __hubFetchError: error, __hubFallback: fallbackValue }
-  }
-}
-
 async function settleTask(task, fallbackValue = []) {
   try {
     return await task
@@ -361,6 +355,80 @@ function replaceById(items, item) {
   return next
 }
 
+function preserveBootstrappedPlayerDetail(summaryPlayer, currentPlayersById) {
+  const existing = currentPlayersById.get(summaryPlayer.id)
+  if (!existing?.isDetailed) {
+    return summaryPlayer
+  }
+
+  return {
+    ...summaryPlayer,
+    records: existing.records ?? [],
+    activity: existing.activity ?? [],
+    tournamentSummary: existing.tournamentSummary ?? null,
+    matchLogs: existing.matchLogs ?? [],
+    isDetailed: true,
+  }
+}
+
+function preserveBootstrappedTeamDetail(summaryTeam, currentTeamsById) {
+  const existing = currentTeamsById.get(summaryTeam.id)
+  if (!existing?.isDetailed) {
+    return summaryTeam
+  }
+
+  return {
+    ...summaryTeam,
+    recentMatches: existing.recentMatches ?? [],
+    aggregateStats: existing.aggregateStats ?? null,
+    isDetailed: true,
+  }
+}
+
+function preserveBootstrappedMatchDetail(summaryMatch, currentMatchesById) {
+  const existing = currentMatchesById.get(summaryMatch.id)
+  if (!existing?.isDetailed) {
+    return summaryMatch
+  }
+
+  return {
+    ...summaryMatch,
+    homeEventStack: existing.homeEventStack ?? [],
+    awayEventStack: existing.awayEventStack ?? [],
+    comparisonStats: existing.comparisonStats ?? [],
+    gameHighlights: existing.gameHighlights ?? [],
+    shotMap: existing.shotMap ?? [],
+    shotZoneMaps: existing.shotZoneMaps ?? null,
+    shotZones: existing.shotZones ?? [],
+    lineups: existing.lineups ?? {
+      home: [],
+      away: [],
+    },
+    lineupTooltips: existing.lineupTooltips ?? {},
+    mvpSummary: existing.mvpSummary ?? [],
+    performances: existing.performances ?? [],
+    isDetailed: true,
+  }
+}
+
+function preserveBootstrappedTournamentDetail(summaryTournament, currentTournamentsById) {
+  const existing = currentTournamentsById.get(summaryTournament.id)
+  if (!existing?.isDetailed) {
+    return summaryTournament
+  }
+
+  return {
+    ...summaryTournament,
+    winnerTeamId: existing.winnerTeamId ?? null,
+    standingsGroups: existing.standingsGroups ?? [],
+    leaders: existing.leaders ?? {},
+    analytics: existing.analytics ?? null,
+    fixtures: existing.fixtures ?? [],
+    bracket: existing.bracket ?? summaryTournament.bracket,
+    isDetailed: true,
+  }
+}
+
 function applyDerivedState(baseState) {
   const teams = enrichTeams(baseState.teams, baseState.matches)
   const players = enrichPlayers(baseState.players, teams)
@@ -387,7 +455,7 @@ function applyDerivedState(baseState) {
 }
 
 function isBootstrapStale() {
-  return !state.bootstrapLoadedAt || (Date.now() - state.bootstrapLoadedAt) >= BOOTSTRAP_REFRESH_INTERVAL_MS
+  return !state.bootstrapLoadedAt || (Date.now() - state.bootstrapLoadedAt) >= BOOTSTRAP_STALE_AFTER_MS
 }
 
 async function ensureBootstrapLoaded(options = {}) {
@@ -411,15 +479,35 @@ async function ensureBootstrapLoaded(options = {}) {
   bootstrapPromise = settleTask(fetchJson('/api/bootstrap', { bypassCache: force }), null)
     .then(async (bootstrapResult) => {
       if (bootstrapResult && !bootstrapResult.__hubFetchError && typeof bootstrapResult === 'object') {
+        const currentTeamsById = indexById(state.teams)
+        const currentPlayersById = indexById(state.players)
+        const currentMatchesById = indexById(state.matches)
+        const currentTournamentsById = indexById(state.tournaments)
         const mappedState = applyDerivedState({
           ...state,
           bootstrapStatus: 'loaded',
           bootstrapError: null,
           bootstrapLoadedAt: Date.now(),
-          teams: Array.isArray(bootstrapResult.teams) ? bootstrapResult.teams.map(mapTeamSummary) : [],
-          players: Array.isArray(bootstrapResult.players) ? bootstrapResult.players.map(mapPlayerSummary) : [],
-          matches: Array.isArray(bootstrapResult.matches) ? bootstrapResult.matches.map(mapMatchSummary) : [],
-          tournaments: Array.isArray(bootstrapResult.tournaments) ? bootstrapResult.tournaments.map(mapTournamentSummary) : [],
+          teams: Array.isArray(bootstrapResult.teams)
+            ? bootstrapResult.teams
+              .map(mapTeamSummary)
+              .map((team) => preserveBootstrappedTeamDetail(team, currentTeamsById))
+            : [],
+          players: Array.isArray(bootstrapResult.players)
+            ? bootstrapResult.players
+              .map(mapPlayerSummary)
+              .map((player) => preserveBootstrappedPlayerDetail(player, currentPlayersById))
+            : [],
+          matches: Array.isArray(bootstrapResult.matches)
+            ? bootstrapResult.matches
+              .map(mapMatchSummary)
+              .map((match) => preserveBootstrappedMatchDetail(match, currentMatchesById))
+            : [],
+          tournaments: Array.isArray(bootstrapResult.tournaments)
+            ? bootstrapResult.tournaments
+              .map(mapTournamentSummary)
+              .map((tournament) => preserveBootstrappedTournamentDetail(tournament, currentTournamentsById))
+            : [],
           media: Array.isArray(bootstrapResult.media) ? bootstrapResult.media.map(mapMediaItem) : [],
           summary: bootstrapResult.summary ?? null,
           matchmakingLeaders: mapMatchmakingLeaders(bootstrapResult.matchmaking_leaders),
@@ -444,26 +532,50 @@ async function ensureBootstrapLoaded(options = {}) {
       }
 
       const [teamsResult, playersResult, matchesResult, tournamentsResult, rawMedia, summaryResult] = bootstrapOrLegacy
-      const failedResults = [teamsResult, playersResult, matchesResult, tournamentsResult]
-        .filter((result) => result && result.__hubFetchError)
-      if (failedResults.length === 4) {
-        throw failedResults[0].__hubFetchError
+      const failedEntries = [
+        ['teams', teamsResult],
+        ['players', playersResult],
+        ['matches', matchesResult],
+        ['tournaments', tournamentsResult],
+      ].filter(([, result]) => result && result.__hubFetchError)
+      if (failedEntries.length === 4) {
+        throw failedEntries[0][1].__hubFetchError
       }
+      // A 1-3/4 partial failure used to be indistinguishable from "genuinely
+      // empty": bootstrapStatus went to 'loaded' and bootstrapError stayed
+      // null while the failed resource silently became []. Surface it here so
+      // any page checking bootstrapError can tell the difference, without
+      // blocking display of the resources that did load.
+      const partialFailureMessage = failedEntries.length > 0
+        ? `Some hub data failed to load (${failedEntries.map(([name]) => name).join(', ')}); showing partial results.`
+        : null
 
       const rawTeams = teamsResult?.__hubFetchError ? [] : teamsResult
       const rawPlayers = playersResult?.__hubFetchError ? [] : playersResult
       const rawMatches = matchesResult?.__hubFetchError ? [] : matchesResult
       const rawTournaments = tournamentsResult?.__hubFetchError ? [] : tournamentsResult
       const rawSummary = summaryResult?.__hubFetchError ? null : summaryResult
+      const currentTeamsById = indexById(state.teams)
+      const currentPlayersById = indexById(state.players)
+      const currentMatchesById = indexById(state.matches)
+      const currentTournamentsById = indexById(state.tournaments)
       const mappedState = applyDerivedState({
         ...state,
         bootstrapStatus: 'loaded',
-        bootstrapError: null,
+        bootstrapError: partialFailureMessage,
         bootstrapLoadedAt: Date.now(),
-        teams: rawTeams.map(mapTeamSummary),
-        players: rawPlayers.map(mapPlayerSummary),
-        matches: rawMatches.map(mapMatchSummary),
-        tournaments: rawTournaments.map(mapTournamentSummary),
+        teams: rawTeams
+          .map(mapTeamSummary)
+          .map((team) => preserveBootstrappedTeamDetail(team, currentTeamsById)),
+        players: rawPlayers
+          .map(mapPlayerSummary)
+          .map((player) => preserveBootstrappedPlayerDetail(player, currentPlayersById)),
+        matches: rawMatches
+          .map(mapMatchSummary)
+          .map((match) => preserveBootstrappedMatchDetail(match, currentMatchesById)),
+        tournaments: rawTournaments
+          .map(mapTournamentSummary)
+          .map((tournament) => preserveBootstrappedTournamentDetail(tournament, currentTournamentsById)),
         media: rawMedia.map(mapMediaItem),
         summary: rawSummary,
         matchmakingLeaders: { scorers: [], assisters: [], saves: [] },
@@ -726,60 +838,104 @@ export function useHubData() {
       return undefined
     }
 
-    const intervalId = window.setInterval(() => {
-      void ensureBootstrapLoaded({ force: true })
-    }, BOOTSTRAP_REFRESH_INTERVAL_MS)
-
-    return () => window.clearInterval(intervalId)
-  }, [snapshot.bootstrapStatus])
-
-  useEffect(() => {
-    if (snapshot.bootstrapStatus !== 'loaded') {
-      return undefined
-    }
-
     const socketUrl = getApiWebSocketUrl()
-    if (!socketUrl || typeof window === 'undefined') {
+    if (typeof window === 'undefined') {
       return undefined
     }
 
     let closed = false
     let socket = null
     let reconnectTimer = null
+    let fallbackIntervalId = null
+    let liveRefreshTimer = null
+
+    const stopFallbackPolling = () => {
+      if (fallbackIntervalId) {
+        window.clearInterval(fallbackIntervalId)
+        fallbackIntervalId = null
+      }
+    }
+
+    const scheduleRefresh = (delay = 0) => {
+      if (closed) return
+      if (liveRefreshTimer) {
+        window.clearTimeout(liveRefreshTimer)
+      }
+      liveRefreshTimer = window.setTimeout(() => {
+        void ensureBootstrapLoaded({ force: true })
+      }, delay)
+    }
+
+    const startFallbackPolling = () => {
+      if (fallbackIntervalId || closed) {
+        return
+      }
+      fallbackIntervalId = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void ensureBootstrapLoaded({ force: true })
+        }
+      }, BOOTSTRAP_FALLBACK_REFRESH_INTERVAL_MS)
+    }
 
     const connect = () => {
-      if (closed) return
+      if (closed || !socketUrl) {
+        startFallbackPolling()
+        return
+      }
       socket = new window.WebSocket(socketUrl)
+
+      socket.onopen = () => {
+        stopFallbackPolling()
+      }
 
       socket.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data)
-          const fingerprint = JSON.stringify(payload)
+          const fingerprint = String(payload?.fingerprint ?? JSON.stringify(payload?.items ?? payload))
           if (fingerprint === latestLiveSyncFingerprint) {
             return
           }
           latestLiveSyncFingerprint = fingerprint
           if (payload?.type === 'hub_sync_state') {
-            void ensureBootstrapLoaded({ force: true })
+            scheduleRefresh(LIVE_REFRESH_DEBOUNCE_MS)
           }
         } catch {
           // Ignore malformed realtime payloads.
         }
       }
 
+      socket.onerror = () => {
+        if (socket && socket.readyState < 2) {
+          socket.close()
+        }
+      }
+
       socket.onclose = () => {
         if (closed) return
+        startFallbackPolling()
         reconnectTimer = window.setTimeout(connect, 3000)
       }
     }
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && isBootstrapStale()) {
+        scheduleRefresh(0)
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
     connect()
 
     return () => {
       closed = true
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
       if (reconnectTimer) {
         window.clearTimeout(reconnectTimer)
       }
+      if (liveRefreshTimer) {
+        window.clearTimeout(liveRefreshTimer)
+      }
+      stopFallbackPolling()
       if (socket && socket.readyState < 2) {
         socket.close()
       }
@@ -894,7 +1050,6 @@ export const listPlayersByTeamId = (teamId) => state.players.filter((player) => 
 export const listMatches = () => state.matches
 export const getMatchById = (matchId) => state.matchIndex.get(String(matchId)) ?? null
 export const listMatchesByTeamId = (teamId) => state.matches.filter((match) => match.homeTeamId === teamId || match.awayTeamId === teamId)
-export const listPlayersByIds = (playerIds) => playerIds.map((playerId) => getPlayerById(playerId)).filter(Boolean)
 export const listTournaments = () => state.tournaments
 export const getTournamentById = (tournamentId) => state.tournamentIndex.get(String(tournamentId)) ?? null
 export const listRecords = () => state.records
@@ -1127,6 +1282,11 @@ function mapMatchSummary(raw) {
     format: formatGameType(raw.game_type),
     date: formatLongDate(raw.match_datetime),
     time: formatTime(raw.match_datetime),
+    // Kept alongside the display-formatted `date`/`time` above (which only
+    // carry day precision) so chronological sorting can use the real
+    // timestamp -- otherwise matches played on the same calendar date sort
+    // in whatever arbitrary order the API happened to return them in.
+    matchDatetime: raw.match_datetime ?? null,
     duration: null,
     mvpId: raw.mvp_steam_id ? String(raw.mvp_steam_id) : null,
     mvpName: raw.mvp_player_name ?? null,
@@ -1320,6 +1480,7 @@ function mapPlayerMatchLog(rawMatch, playerId) {
     format: formatGameType(rawMatch.game_type),
     date: formatLongDate(rawMatch.match_datetime),
     time: formatTime(rawMatch.match_datetime),
+    matchDatetime: rawMatch.match_datetime ?? null,
     mvpId: rawMatch.is_match_mvp ? playerId : null,
     performances: [performance],
   }
@@ -1849,6 +2010,14 @@ function mapTournamentFixture(rawFixture, tournament) {
     date: formatLongDate(matchDate),
     time: formatTime(matchDate),
     leagueKey,
+    stageType: rawFixture.stage_type ?? 'league',
+    roundNumber: rawFixture.round_number ?? null,
+    bracketSlot: rawFixture.bracket_slot ?? null,
+    homeSource: rawFixture.home_source ?? null,
+    awaySource: rawFixture.away_source ?? null,
+    winnerGuildId: rawFixture.winner_guild_id != null ? String(rawFixture.winner_guild_id) : null,
+    winnerToFixtureId: rawFixture.winner_to_fixture_id != null ? String(rawFixture.winner_to_fixture_id) : null,
+    loserToFixtureId: rawFixture.loser_to_fixture_id != null ? String(rawFixture.loser_to_fixture_id) : null,
     weekNumber: rawFixture.week_number ?? null,
   }
 }
@@ -2246,8 +2415,12 @@ function deriveTeamCompetition(team, matches) {
 }
 
 function compareMatchDates(left, right) {
-  const leftDate = parseDisplayDate(left.date)
-  const rightDate = parseDisplayDate(right.date)
+  // Prefer the raw timestamp (full time-of-day precision) so matches played
+  // on the same calendar date still sort correctly; `date` is a
+  // display-formatted, day-only string and falls back to arbitrary API
+  // order for same-day matches if used for sorting.
+  const leftDate = parseDisplayDate(left.matchDatetime) ?? parseDisplayDate(left.date)
+  const rightDate = parseDisplayDate(right.matchDatetime) ?? parseDisplayDate(right.date)
   return (rightDate?.getTime() ?? 0) - (leftDate?.getTime() ?? 0)
 }
 

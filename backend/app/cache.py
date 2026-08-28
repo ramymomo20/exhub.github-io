@@ -47,11 +47,26 @@ async def get_json(client: Redis | None, key: str) -> Any | None:
     return json.loads(payload)
 
 
+def _sweep_expired_local_cache() -> None:
+    now = time.monotonic()
+    expired_keys = [key for key, (expires_at, _payload) in _LOCAL_CACHE.items() if expires_at < now]
+    for key in expired_keys:
+        _LOCAL_CACHE.pop(key, None)
+
+
 async def set_json(client: Redis | None, key: str, value: Any, ttl_seconds: int) -> None:
     if ttl_seconds <= 0:
         return
     payload = json.dumps(value)
     if client is None:
+        # Some cache keys (e.g. the bootstrap payload) embed a token that
+        # changes every sync cycle, so the same logical entry never gets
+        # overwritten in place -- it just accumulates a new key each cycle.
+        # Without this local fallback (no Redis configured) never evicts on
+        # its own, so memory grows without bound over the process's lifetime.
+        # Sweeping expired entries on every write keeps it bounded by whatever
+        # is currently unexpired.
+        _sweep_expired_local_cache()
         _LOCAL_CACHE[key] = (time.monotonic() + ttl_seconds, payload)
         return
     try:

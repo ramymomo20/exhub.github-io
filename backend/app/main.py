@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
 import re
@@ -15,6 +16,9 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import auth, cache, config, player_registration
 from .db import create_hub_postgres_pool, public_row, public_rows
+from .rate_limit import RateLimitMiddleware
+
+logger = logging.getLogger("iosca_hub.api")
 
 OPTIONAL_MATCH_PLAYER_STATS_COLUMNS = (
     "free_kicks",
@@ -52,32 +56,45 @@ class LiveSyncBroker:
 
 
 async def _fetch_live_sync_payload(pool) -> dict[str, Any]:
+    # error_message deliberately excluded -- this is a public, unauthenticated
+    # feed, and raw exception text (e.g. from asyncpg) can include internal
+    # table/column/constraint names. `status` already tells clients whether the
+    # last sync succeeded.
     rows = await pool.fetch(
         f"""
-        SELECT sync_key, last_synced_at, rows_synced, status, error_message, updated_at
+        SELECT sync_key, last_source_updated_at, rows_synced, status
         FROM "{config.HUB_POSTGRES_SCHEMA}".hub_sync_state
         ORDER BY sync_key ASC
         """
     )
+    items = public_rows([dict(row) for row in rows])
+    fingerprint = hashlib.sha1(
+        json.dumps(items, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
     return {
         "type": "hub_sync_state",
-        "items": public_rows([dict(row) for row in rows]),
-        "generated_at": datetime.utcnow().isoformat(),
+        "items": items,
+        "fingerprint": fingerprint,
     }
 
 
 async def _run_live_sync_poller(app: FastAPI) -> None:
     while True:
         try:
-            payload = await _fetch_live_sync_payload(app.state.hub_pool)
-            fingerprint = json.dumps(payload, sort_keys=True)
-            if fingerprint != getattr(app.state, "live_sync_fingerprint", None):
-                app.state.live_sync_fingerprint = fingerprint
-                await app.state.live_sync_broker.broadcast(payload)
+            # Skip the DB round trip entirely when nobody is listening on
+            # /ws/live. Previously this queried hub_sync_state every
+            # HUB_LIVE_SYNC_POLL_SECONDS (default 5s) forever, even with zero
+            # connected clients -- the steadiest egress cost in the Hub API.
+            if app.state.live_sync_broker.connections:
+                payload = await _fetch_live_sync_payload(app.state.hub_pool)
+                fingerprint = json.dumps(payload, sort_keys=True)
+                if fingerprint != getattr(app.state, "live_sync_fingerprint", None):
+                    app.state.live_sync_fingerprint = fingerprint
+                    await app.state.live_sync_broker.broadcast(payload)
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            logger.exception("Live sync poller iteration failed")
         await asyncio.sleep(config.HUB_LIVE_SYNC_POLL_SECONDS)
 
 
@@ -126,6 +143,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
+)
+
+app.add_middleware(
+    RateLimitMiddleware,
+    limit=config.HUB_RATE_LIMIT_REQUESTS,
+    window_seconds=config.HUB_RATE_LIMIT_WINDOW_SECONDS,
 )
 
 
@@ -563,8 +586,6 @@ WITH tournament_match_rows AS (
     LEFT JOIN hub_players p ON p.steam_id = pmd.steam_id
     WHERE f.tournament_id = %s
       AND f.played_match_stats_id IS NOT NULL
-      AND COALESCE(f.is_forfeit_home, FALSE) = FALSE
-      AND COALESCE(f.is_forfeit_away, FALSE) = FALSE
 )
 """
 
@@ -627,7 +648,7 @@ async def build_tournament_player_totals(request: Request, tournament_id: int) -
         ORDER BY goals DESC, assists DESC, avg_match_rating DESC NULLS LAST, player_name ASC
         """,
         (tournament_id,),
-        cache_ttl=0,
+        cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
     )
 
 
@@ -666,7 +687,7 @@ async def build_tournament_team_metrics(request: Request, tournament_id: int) ->
         ORDER BY standings.points DESC, standings.goal_diff DESC, standings.goals_for DESC, standings.team_name ASC
         """,
         (tournament_id, tournament_id),
-        cache_ttl=0,
+        cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
     )
 
 
@@ -700,7 +721,7 @@ async def build_tournament_performance_extremes(request: Request, tournament_id:
         LIMIT 1
         """,
         (tournament_id,),
-        cache_ttl=0,
+        cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
         cache_namespace="sql:tournament-best-performance",
     )
     worst = await fetch_one(
@@ -732,7 +753,7 @@ async def build_tournament_performance_extremes(request: Request, tournament_id:
         LIMIT 1
         """,
         (tournament_id,),
-        cache_ttl=0,
+        cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
         cache_namespace="sql:tournament-worst-performance",
     )
     return {
@@ -786,7 +807,7 @@ async def build_tournament_team_of_week(request: Request, tournament_id: int) ->
         ORDER BY rows.match_rating DESC, rows.goals DESC, rows.assists DESC, rows.interceptions DESC, rows.player_name ASC
         """,
         (tournament_id,),
-        cache_ttl=0,
+        cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
     )
     if not rows:
         return {}
@@ -899,7 +920,7 @@ async def list_players(
         LIMIT %s OFFSET %s
         """,
         tuple(params),
-        cache_ttl=0,
+        cache_ttl=config.PLAYER_LIST_CACHE_TTL_SECONDS,
     )
 
 
@@ -908,7 +929,10 @@ async def get_player(request: Request, steam_id: str):
     player_select_from = build_player_select_from(
         getattr(request.app.state, "hub_match_player_stats_columns", set()),
     )
-    player = await fetch_one(
+    # These two queries are independent of each other (recent_matches only
+    # needs steam_id, which we already have) -- run them concurrently instead
+    # of paying two sequential round-trips.
+    player_task = fetch_one(
         request,
         f"""
         SELECT {PLAYER_SELECT_FIELDS}
@@ -916,12 +940,9 @@ async def get_player(request: Request, steam_id: str):
         WHERE p.steam_id = %s
         """,
         (steam_id,),
-        cache_ttl=0,
+        cache_ttl=config.PLAYER_DETAIL_CACHE_TTL_SECONDS,
     )
-    if not player:
-        raise HTTPException(status_code=404, detail="Player not found")
-
-    player["recent_matches"] = await fetch_all(
+    recent_matches_task = fetch_all(
         request,
         f"""
         SELECT
@@ -948,11 +969,16 @@ async def get_player(request: Request, steam_id: str):
         ) overview ON overview.match_stats_id = pmd.match_stats_id
         WHERE pmd.steam_id = %s
         ORDER BY overview.match_datetime DESC
-        LIMIT 500
+        LIMIT %s
         """,
-        (steam_id,),
-        cache_ttl=0,
+        (steam_id, config.PLAYER_RECENT_MATCH_LIMIT),
+        cache_ttl=config.PLAYER_DETAIL_CACHE_TTL_SECONDS,
     )
+    player, recent_matches = await asyncio.gather(player_task, recent_matches_task)
+    if not player:
+        raise HTTPException(status_code=404, detail="Player not found")
+
+    player["recent_matches"] = recent_matches
     return player
 
 
@@ -981,7 +1007,7 @@ async def _load_matchmaking_monthly_leaders(
         LIMIT %s
         """,
         params,
-        cache_ttl=0,
+        cache_ttl=config.MATCHMAKING_LEADERS_CACHE_TTL_SECONDS,
     )
     assisters = await fetch_all(
         request,
@@ -1001,7 +1027,7 @@ async def _load_matchmaking_monthly_leaders(
         LIMIT %s
         """,
         params,
-        cache_ttl=0,
+        cache_ttl=config.MATCHMAKING_LEADERS_CACHE_TTL_SECONDS,
     )
     saves = await fetch_all(
         request,
@@ -1021,7 +1047,7 @@ async def _load_matchmaking_monthly_leaders(
         LIMIT %s
         """,
         params,
-        cache_ttl=0,
+        cache_ttl=config.MATCHMAKING_LEADERS_CACHE_TTL_SECONDS,
     )
     return {
         "scorers": scorers,
@@ -1041,7 +1067,7 @@ async def matchmaking_leaders(
         "matchmaking-leaders",
         f"{window_days}:{limit}",
         lambda: _load_matchmaking_monthly_leaders(request, window_days=window_days, limit=limit),
-        ttl=0,
+        ttl=config.MATCHMAKING_LEADERS_CACHE_TTL_SECONDS,
     )
 
 
@@ -1056,7 +1082,7 @@ async def list_teams(request: Request, limit: int = Query(100, ge=1, le=250), of
         LIMIT %s OFFSET %s
         """,
         (limit, offset),
-        cache_ttl=0,
+        cache_ttl=config.TEAM_LIST_CACHE_TTL_SECONDS,
     )
 
 
@@ -1065,11 +1091,16 @@ async def get_team(request: Request, guild_id: str):
     player_select_from = build_player_select_from(
         getattr(request.app.state, "hub_match_player_stats_columns", set()),
     )
-    team = await fetch_one(request, "SELECT * FROM v_hub_team_profile_summary WHERE guild_id = %s", (guild_id,), cache_ttl=0)
-    if not team:
-        raise HTTPException(status_code=404, detail="Team not found")
-
-    team["recent_matches"] = await fetch_all(
+    # team's existence gates nothing about these three -- they only need
+    # guild_id, which is already known -- so run all four fetches concurrently
+    # instead of four sequential round-trips.
+    team_task = fetch_one(
+        request,
+        "SELECT * FROM v_hub_team_profile_summary WHERE guild_id = %s",
+        (guild_id,),
+        cache_ttl=config.TEAM_DETAIL_CACHE_TTL_SECONDS,
+    )
+    recent_matches_task = fetch_all(
         request,
         f"""
         SELECT {MATCH_SELECT_FIELDS}
@@ -1079,9 +1110,9 @@ async def get_team(request: Request, guild_id: str):
         LIMIT 20
         """,
         (guild_id, guild_id),
-        cache_ttl=0,
+        cache_ttl=config.TEAM_DETAIL_CACHE_TTL_SECONDS,
     )
-    team["players"] = await fetch_all(
+    players_task = fetch_all(
         request,
         f"""
         SELECT {PLAYER_SELECT_FIELDS}
@@ -1090,9 +1121,9 @@ async def get_team(request: Request, guild_id: str):
         ORDER BY p.rating DESC, p.display_name ASC
         """,
         (guild_id,),
-        cache_ttl=0,
+        cache_ttl=config.TEAM_DETAIL_CACHE_TTL_SECONDS,
     )
-    team["aggregate_player_stats"] = await fetch_one(
+    aggregate_task = fetch_one(
         request,
         """
         SELECT
@@ -1137,8 +1168,18 @@ async def get_team(request: Request, guild_id: str):
         ) = %s
         """,
         (guild_id,),
-        cache_ttl=0,
+        cache_ttl=config.TEAM_DETAIL_CACHE_TTL_SECONDS,
     )
+
+    team, recent_matches, players, aggregate_player_stats = await asyncio.gather(
+        team_task, recent_matches_task, players_task, aggregate_task
+    )
+    if not team:
+        raise HTTPException(status_code=404, detail="Team not found")
+
+    team["recent_matches"] = recent_matches
+    team["players"] = players
+    team["aggregate_player_stats"] = aggregate_player_stats
     return team
 
 
@@ -1166,12 +1207,13 @@ async def list_matches(
         LIMIT %s OFFSET %s
         """,
         tuple(params),
-        cache_ttl=0,
+        cache_ttl=config.MATCH_LIST_CACHE_TTL_SECONDS,
     )
 
 
 @app.get("/api/matches/{match_stats_id}")
 async def get_match(request: Request, match_stats_id: int):
+    detail_cache_ttl = 0
     match = await fetch_one(
         request,
         f"""
@@ -1180,30 +1222,32 @@ async def get_match(request: Request, match_stats_id: int):
         WHERE m.match_stats_id = %s
         """,
         (match_stats_id,),
-        cache_ttl=0,
+        cache_ttl=detail_cache_ttl,
     )
     if not match:
         raise HTTPException(status_code=404, detail="Match not found")
 
     detail_cache_ttl = config.API_CACHE_TTL_SECONDS if _is_historical_match(match.get("match_datetime")) else 0
 
-    match["lineups"] = await fetch_all(
-        request,
-        "SELECT * FROM hub_match_lineups WHERE match_stats_id = %s ORDER BY side, slot_order, position_code",
-        (match_stats_id,),
-        cache_ttl=detail_cache_ttl,
-    )
-    match["player_stats"] = await fetch_all(
-        request,
-        "SELECT * FROM hub_match_player_stats WHERE match_stats_id = %s ORDER BY team_side, position_code, player_name",
-        (match_stats_id,),
-        cache_ttl=detail_cache_ttl,
-    )
-    match["events"] = await fetch_all(
-        request,
-        "SELECT * FROM hub_match_events WHERE match_stats_id = %s ORDER BY match_second, event_index",
-        (match_stats_id,),
-        cache_ttl=detail_cache_ttl,
+    match["lineups"], match["player_stats"], match["events"] = await asyncio.gather(
+        fetch_all(
+            request,
+            "SELECT * FROM hub_match_lineups WHERE match_stats_id = %s ORDER BY side, slot_order, position_code",
+            (match_stats_id,),
+            cache_ttl=detail_cache_ttl,
+        ),
+        fetch_all(
+            request,
+            "SELECT * FROM hub_match_player_stats WHERE match_stats_id = %s ORDER BY team_side, position_code, player_name",
+            (match_stats_id,),
+            cache_ttl=detail_cache_ttl,
+        ),
+        fetch_all(
+            request,
+            "SELECT * FROM hub_match_events WHERE match_stats_id = %s ORDER BY match_second, event_index",
+            (match_stats_id,),
+            cache_ttl=detail_cache_ttl,
+        ),
     )
     return match
 
@@ -1219,64 +1263,89 @@ async def list_tournaments(request: Request, limit: int = Query(50, ge=1, le=100
         LIMIT %s OFFSET %s
         """,
         (limit, offset),
-        cache_ttl=0,
+        cache_ttl=config.TOURNAMENT_LIST_CACHE_TTL_SECONDS,
     )
 
 
 @app.get("/api/tournaments/{tournament_id}")
 async def get_tournament(request: Request, tournament_id: int):
-    tournament = await fetch_one(request, "SELECT * FROM hub_tournaments WHERE tournament_id = %s", (tournament_id,), cache_ttl=0)
+    tournament = await fetch_one(
+        request,
+        "SELECT * FROM hub_tournaments WHERE tournament_id = %s",
+        (tournament_id,),
+        cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
+    )
     if not tournament:
         raise HTTPException(status_code=404, detail="Tournament not found")
 
-    tournament["teams"] = await fetch_all(
-        request,
-        "SELECT * FROM hub_tournament_teams WHERE tournament_id = %s ORDER BY league_key, seed, team_name",
-        (tournament_id,),
-        cache_ttl=0,
-    )
-    tournament["standings"] = await fetch_all(
-        request,
-        "SELECT * FROM v_hub_tournament_standings_enriched WHERE tournament_id = %s ORDER BY points DESC, goal_diff DESC, goals_for DESC, team_name ASC",
-        (tournament_id,),
-        cache_ttl=0,
-    )
-    tournament["fixtures"] = await fetch_all(
-        request,
-        """
-        SELECT
-            fixture.*,
-            played.match_datetime AS played_match_datetime,
-            played.home_score AS played_home_score,
-            played.away_score AS played_away_score,
-            played.game_type AS played_game_type,
-            played.match_id AS played_match_id,
-            played.home_team_name AS played_home_team_name,
-            played.away_team_name AS played_away_team_name
-        FROM hub_tournament_fixtures fixture
-        LEFT JOIN (
+    # All of these only need tournament_id, which we already have -- and
+    # previously ran as 8 sequential round-trips (4 here, plus 4 more inside
+    # the analytics builders) on every single request to this route. Firing
+    # them all concurrently, combined with giving the analytics builders real
+    # caching (they were hardcoded to cache_ttl=0), is the single biggest
+    # request-latency and DB-load win in this file.
+    (
+        tournament["teams"],
+        tournament["standings"],
+        tournament["fixtures"],
+        player_totals,
+        team_metrics,
+        performance_extremes,
+        team_of_the_week,
+    ) = await asyncio.gather(
+        fetch_all(
+            request,
+            "SELECT * FROM hub_tournament_teams WHERE tournament_id = %s ORDER BY league_key, seed, team_name",
+            (tournament_id,),
+            cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
+        ),
+        fetch_all(
+            request,
+            "SELECT * FROM v_hub_tournament_standings_enriched WHERE tournament_id = %s ORDER BY points DESC, goal_diff DESC, goals_for DESC, team_name ASC",
+            (tournament_id,),
+            cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
+        ),
+        fetch_all(
+            request,
+            """
             SELECT
-                m.match_stats_id,
-                m.match_id,
-                m.match_datetime,
-                m.home_team_name,
-                m.away_team_name,
-                m.home_score,
-                m.away_score,
-                m.game_type
-            FROM v_hub_match_overview m
-        ) played ON played.match_stats_id = fixture.played_match_stats_id
-        WHERE fixture.tournament_id = %s
-        ORDER BY fixture.league_key, fixture.week_number, fixture.fixture_id
-        """,
-        (tournament_id,),
-        cache_ttl=0,
+                fixture.*,
+                played.match_datetime AS played_match_datetime,
+                played.home_score AS played_home_score,
+                played.away_score AS played_away_score,
+                played.game_type AS played_game_type,
+                played.match_id AS played_match_id,
+                played.home_team_name AS played_home_team_name,
+                played.away_team_name AS played_away_team_name
+            FROM hub_tournament_fixtures fixture
+            LEFT JOIN (
+                SELECT
+                    m.match_stats_id,
+                    m.match_id,
+                    m.match_datetime,
+                    m.home_team_name,
+                    m.away_team_name,
+                    m.home_score,
+                    m.away_score,
+                    m.game_type
+                FROM v_hub_match_overview m
+            ) played ON played.match_stats_id = fixture.played_match_stats_id
+            WHERE fixture.tournament_id = %s
+            ORDER BY fixture.league_key, (fixture.week_number IS NULL), fixture.week_number, fixture.fixture_id
+            """,
+            (tournament_id,),
+            cache_ttl=config.TOURNAMENT_DETAIL_CACHE_TTL_SECONDS,
+        ),
+        build_tournament_player_totals(request, tournament_id),
+        build_tournament_team_metrics(request, tournament_id),
+        build_tournament_performance_extremes(request, tournament_id),
+        build_tournament_team_of_week(request, tournament_id),
     )
     tournament["analytics"] = {
-        "player_totals": await build_tournament_player_totals(request, tournament_id),
-        "team_metrics": await build_tournament_team_metrics(request, tournament_id),
-        "performance_extremes": await build_tournament_performance_extremes(request, tournament_id),
-        "team_of_the_week": await build_tournament_team_of_week(request, tournament_id),
+        "player_totals": player_totals,
+        "team_metrics": team_metrics,
+        "performance_extremes": performance_extremes,
+        "team_of_the_week": team_of_the_week,
     }
     return tournament
 
@@ -1305,6 +1374,7 @@ async def list_media(
         LIMIT %s OFFSET %s
         """,
         tuple(params),
+        cache_ttl=config.MEDIA_LIST_CACHE_TTL_SECONDS,
     )
 
 
@@ -1340,7 +1410,7 @@ async def hub_summary(request: Request):
             ) AS last_full_sync_at
         """,
         (),
-        cache_ttl=0,
+        cache_ttl=config.SUMMARY_CACHE_TTL_SECONDS,
         cache_namespace="summary",
     )
 
@@ -1361,7 +1431,7 @@ async def hub_bootstrap(request: Request):
             ORDER BY average_rating DESC, name ASC
             """,
             (),
-            cache_ttl=0,
+            cache_ttl=config.TEAM_LIST_CACHE_TTL_SECONDS,
         )
         players_task = fetch_all(
             request,
@@ -1371,7 +1441,7 @@ async def hub_bootstrap(request: Request):
             ORDER BY p.rating DESC, p.display_name ASC
             """,
             (),
-            cache_ttl=0,
+            cache_ttl=config.PLAYER_LIST_CACHE_TTL_SECONDS,
         )
         matches_task = fetch_all(
             request,
@@ -1379,10 +1449,10 @@ async def hub_bootstrap(request: Request):
             SELECT {MATCH_SELECT_FIELDS}
             {MATCH_SELECT_FROM}
             ORDER BY m.match_datetime DESC
-            LIMIT 5000
+            LIMIT %s
             """,
-            (),
-            cache_ttl=0,
+            (config.BOOTSTRAP_MATCH_LIMIT,),
+            cache_ttl=config.MATCH_LIST_CACHE_TTL_SECONDS,
         )
         tournaments_task = fetch_all(
             request,
@@ -1390,9 +1460,10 @@ async def hub_bootstrap(request: Request):
             SELECT *
             FROM hub_tournaments
             ORDER BY created_at DESC
+            LIMIT %s
             """,
-            (),
-            cache_ttl=0,
+            (config.BOOTSTRAP_TOURNAMENT_LIMIT,),
+            cache_ttl=config.TOURNAMENT_LIST_CACHE_TTL_SECONDS,
         )
         media_task = fetch_all(
             request,
@@ -1401,10 +1472,10 @@ async def hub_bootstrap(request: Request):
             FROM hub_media_assets
             WHERE is_public = TRUE
             ORDER BY created_at DESC
-            LIMIT 1000
+            LIMIT %s
             """,
-            (),
-            cache_ttl=0,
+            (config.BOOTSTRAP_MEDIA_LIMIT,),
+            cache_ttl=config.MEDIA_LIST_CACHE_TTL_SECONDS,
         )
         summary_task = hub_summary(request)
         matchmaking_leaders_task = _load_matchmaking_monthly_leaders(request)
@@ -1434,15 +1505,21 @@ async def hub_bootstrap(request: Request):
         "bootstrap",
         cache_token,
         load_payload,
-        ttl=0,
+        ttl=config.BOOTSTRAP_CACHE_TTL_SECONDS,
     )
 
 
 @app.get("/api/sync-state")
 async def sync_state(request: Request):
+    # error_message excluded -- see _fetch_live_sync_payload for why this
+    # public, unauthenticated route shouldn't return raw exception text.
     return await fetch_all(
         request,
-        "SELECT * FROM hub_sync_state ORDER BY updated_at DESC",
+        """
+        SELECT sync_key, last_synced_at, last_source_updated_at, rows_synced, status, updated_at
+        FROM hub_sync_state
+        ORDER BY updated_at DESC
+        """,
     )
 
 
@@ -1456,6 +1533,7 @@ async def hub_live_socket(websocket: WebSocket):
     except WebSocketDisconnect:
         broker.disconnect(websocket)
     except Exception:
+        logger.exception("Live sync websocket connection failed")
         broker.disconnect(websocket)
 
 
@@ -1468,6 +1546,18 @@ async def auth_session(request: Request):
     if not session:
         return {"authenticated": False, "user": None}
     return await auth.build_session_payload(request.app.state.hub_pool, int(session["user_id"]))
+
+
+@app.get("/api/auth/providers")
+async def auth_providers():
+    return {
+        "discord": {
+            "configured": bool(config.HUB_DISCORD_CLIENT_ID and config.HUB_DISCORD_CLIENT_SECRET),
+        },
+        "steam": {
+            "configured": bool(config.HUB_STEAM_OPENID_URL),
+        },
+    }
 
 
 @app.get("/api/player-registration/status")
@@ -1530,13 +1620,17 @@ async def auth_unlink_identity(request: Request, provider: str, provider_subject
 
 @app.get("/api/auth/discord/start")
 async def auth_discord_start(request: Request, intent: str = Query("login", pattern="^(login|link)$")):
-    return RedirectResponse(auth.build_discord_authorize_url(request, intent=intent), status_code=302)
+    state = auth.create_oauth_state(intent)
+    response = RedirectResponse(auth.build_discord_authorize_url(request, state=state), status_code=302)
+    auth.set_oauth_state_cookie(response, state)
+    return response
 
 
 @app.get("/api/auth/discord/callback")
-async def auth_discord_callback(request: Request, code: str | None = None, state: str = "login"):
+async def auth_discord_callback(request: Request, code: str | None = None, state: str | None = None):
     if not code:
         raise HTTPException(status_code=400, detail="Missing Discord authorization code.")
+    intent = auth.verify_oauth_state(state, request.cookies.get(auth.OAUTH_STATE_COOKIE_NAME))
     redirect_uri = auth.provider_callback_url(request, "/api/auth/discord/callback")
     profile = await auth.exchange_discord_code(code, redirect_uri)
     user_id, result = await auth.login_or_link_identity(
@@ -1546,26 +1640,30 @@ async def auth_discord_callback(request: Request, code: str | None = None, state
         display_name=profile["display_name"],
         avatar_url=profile["avatar_url"],
         profile_json=profile["profile_json"],
-        intent=state,
+        intent=intent,
     )
     token, expires_at = await auth.create_session(request.app.state.hub_pool, user_id, request)
     response = RedirectResponse(auth.build_frontend_url("/account", discord=result), status_code=303)
     auth.set_session_cookie(response, token, expires_at)
+    auth.clear_oauth_state_cookie(response)
     return response
 
 
 @app.get("/api/auth/steam/start")
 async def auth_steam_start(request: Request, intent: str = Query("login", pattern="^(login|link)$")):
-    return RedirectResponse(auth.build_steam_authorize_url(request, intent=intent), status_code=302)
+    state = auth.create_oauth_state(intent)
+    response = RedirectResponse(auth.build_steam_authorize_url(request, state=state), status_code=302)
+    auth.set_oauth_state_cookie(response, state)
+    return response
 
 
 @app.get("/api/auth/steam/callback")
 async def auth_steam_callback(request: Request):
     params = {key: value for key, value in request.query_params.items()}
-    state = str(params.get("state") or "login").strip().lower()
+    intent = auth.verify_oauth_state(params.get("state"), request.cookies.get(auth.OAUTH_STATE_COOKIE_NAME))
     profile = await auth.resolve_steam_identity(request, params)
     current_user = await auth.current_user_from_request(request)
-    if state == "link" and current_user:
+    if intent == "link" and current_user:
         rows = await request.app.state.hub_pool.fetch(
             f"""
             SELECT provider_subject
@@ -1589,6 +1687,7 @@ async def auth_steam_callback(request: Request):
                 target_discord_id=target_discord_id,
             )
             response = RedirectResponse(auth.build_frontend_url("/account", steam="pending_dm"), status_code=303)
+            auth.clear_oauth_state_cookie(response)
             return response
 
     user_id, result = await auth.login_or_link_identity(
@@ -1598,11 +1697,12 @@ async def auth_steam_callback(request: Request):
         display_name=profile["display_name"],
         avatar_url=profile["avatar_url"],
         profile_json=profile["profile_json"],
-        intent=state,
+        intent=intent,
     )
     token, expires_at = await auth.create_session(request.app.state.hub_pool, user_id, request)
     response = RedirectResponse(auth.build_frontend_url("/account", steam=result), status_code=303)
     auth.set_session_cookie(response, token, expires_at)
+    auth.clear_oauth_state_cookie(response)
     return response
 
 

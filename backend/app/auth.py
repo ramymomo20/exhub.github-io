@@ -21,9 +21,55 @@ DISCORD_AUTHORIZE_URL = "https://discord.com/oauth2/authorize"
 DISCORD_TOKEN_URL = "https://discord.com/api/oauth2/token"
 DISCORD_ME_URL = "https://discord.com/api/users/@me"
 
+OAUTH_STATE_COOKIE_NAME = "hub_oauth_state"
+OAUTH_STATE_TTL_SECONDS = 600
+
 
 def _now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.utcnow()
+
+
+def _as_utc_cookie_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def normalize_legacy_steam_id(value: str | None) -> str | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+
+    raw = raw.replace("STEAM0:", "STEAM_0:")
+    if raw.upper().startswith("STEAM_"):
+        parts = raw.split(":")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            return f"STEAM_0:{int(parts[1]) % 2}:{int(parts[2])}"
+        return None
+
+    if raw.startswith("[") and raw.endswith("]") and raw.upper().startswith("[U:"):
+        try:
+            account_id = int(raw.split(":")[-1].rstrip("]"))
+        except (TypeError, ValueError):
+            return None
+        y = account_id % 2
+        z = (account_id - y) // 2
+        return f"STEAM_0:{y}:{z}"
+
+    if raw.isdigit() and len(raw) >= 16:
+        id64_base = 76561197960265728
+        try:
+            steam64 = int(raw)
+        except (TypeError, ValueError):
+            return None
+        if steam64 <= id64_base:
+            return None
+        offset = steam64 - id64_base
+        y = offset % 2
+        z = (offset - y) // 2
+        return f"STEAM_0:{y}:{z}"
+
+    return None
 
 
 def _token_digest(token: str) -> str:
@@ -80,7 +126,7 @@ def set_session_cookie(response: Response, token: str, expires_at: datetime) -> 
     response.set_cookie(
         key=config.HUB_SESSION_COOKIE_NAME,
         value=token,
-        expires=expires_at,
+        expires=_as_utc_cookie_datetime(expires_at),
         httponly=True,
         secure=config.HUB_SESSION_COOKIE_SECURE,
         samesite=config.HUB_SESSION_COOKIE_SAMESITE,
@@ -96,6 +142,90 @@ def clear_session_cookie(response: Response) -> None:
         path="/",
         secure=config.HUB_SESSION_COOKIE_SECURE,
         samesite=config.HUB_SESSION_COOKIE_SAMESITE,
+    )
+
+
+def _sign_oauth_state(nonce: str, intent: str, issued_at: int) -> str:
+    payload = f"{nonce}:{intent}:{issued_at}"
+    signature = hmac.new(
+        config.HUB_SESSION_SECRET.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{payload}:{signature}"
+
+
+def create_oauth_state(intent: str) -> str:
+    """Build the signed, single-use OAuth `state` value for a login/link attempt.
+
+    The same value is sent to the provider as `state` AND stored in a short-lived
+    cookie set on this response. The callback route later requires both to match
+    (see verify_oauth_state) -- this is the CSRF defense for the OAuth flow: an
+    attacker can capture their own valid `code`, but they cannot forge the cookie
+    that only the victim's browser holds, so they can't redirect a victim into
+    linking the attacker's identity onto the victim's account, or into a
+    login-CSRF session fixation.
+    """
+    nonce = secrets.token_urlsafe(16)
+    issued_at = int(_now_utc().timestamp())
+    return _sign_oauth_state(nonce, intent, issued_at)
+
+
+def verify_oauth_state(state_param: str | None, cookie_value: str | None) -> str:
+    """Validate the OAuth callback's `state` query param against the cookie set at
+    the start of the flow. Returns the verified intent ("login" or "link").
+    Raises HTTPException on any mismatch, forged signature, or expiry."""
+    if not state_param or not cookie_value:
+        raise HTTPException(status_code=400, detail="Missing or expired OAuth state. Please try again.")
+    if not hmac.compare_digest(state_param, cookie_value):
+        raise HTTPException(status_code=400, detail="OAuth state mismatch. Please try again.")
+
+    parts = state_param.split(":")
+    if len(parts) != 4:
+        raise HTTPException(status_code=400, detail="Malformed OAuth state.")
+    nonce, intent, issued_at_str, _signature = parts
+    try:
+        issued_at = int(issued_at_str)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Malformed OAuth state.")
+
+    expected = _sign_oauth_state(nonce, intent, issued_at)
+    if not hmac.compare_digest(expected, state_param):
+        raise HTTPException(status_code=400, detail="OAuth state signature invalid.")
+
+    if _now_utc().timestamp() - issued_at > OAUTH_STATE_TTL_SECONDS:
+        raise HTTPException(status_code=400, detail="OAuth state expired. Please try again.")
+
+    if intent not in ("login", "link"):
+        raise HTTPException(status_code=400, detail="Invalid OAuth intent.")
+
+    return intent
+
+
+def set_oauth_state_cookie(response: Response, state: str) -> None:
+    response.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=state,
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        httponly=True,
+        secure=config.HUB_SESSION_COOKIE_SECURE,
+        # Must be "lax", not the session cookie's config-driven SameSite value:
+        # this cookie has to survive the top-level GET redirect back from
+        # Discord/Steam (a cross-site navigation), which SameSite=Strict blocks
+        # and SameSite=None would also work for but needlessly relaxes further.
+        samesite="lax",
+        domain=config.HUB_SESSION_COOKIE_DOMAIN or None,
+        path="/",
+    )
+
+
+def clear_oauth_state_cookie(response: Response) -> None:
+    response.delete_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        domain=config.HUB_SESSION_COOKIE_DOMAIN or None,
+        path="/",
+        secure=config.HUB_SESSION_COOKIE_SECURE,
+        samesite="lax",
     )
 
 
@@ -154,13 +284,15 @@ async def build_session_payload(pool, user_id: int) -> dict[str, Any]:
     if not user:
         raise HTTPException(status_code=404, detail="Auth user not found")
     identities = await list_identities(pool, user_id)
+    primary_steam_id = user.get("primary_steam_id")
     return {
         "authenticated": True,
         "user": public_row({
             "user_id": user["user_id"],
             "display_name": user.get("display_name"),
             "primary_discord_id": user.get("primary_discord_id"),
-            "primary_steam_id": user.get("primary_steam_id"),
+            "primary_steam_id": primary_steam_id,
+            "primary_steam_legacy_id": normalize_legacy_steam_id(primary_steam_id),
             "created_at": user.get("created_at"),
             "updated_at": user.get("updated_at"),
             "last_login_at": user.get("last_login_at"),
@@ -449,50 +581,57 @@ async def set_identity_primary(pool, *, user_id: int, provider: str, provider_su
 
 
 async def unlink_identity(pool, *, user_id: int, provider: str, provider_subject: str) -> None:
-    identity = await find_user_identity(pool, user_id, provider, provider_subject)
-    if not identity:
-        raise HTTPException(status_code=404, detail="Identity not found.")
+    # The count-then-delete here has to be one atomic unit: two near-simultaneous
+    # unlink calls on an account with exactly 2 identities could otherwise both
+    # read count == 2 before either deletes, and both proceed, stripping the
+    # account to zero identities (permanently unreachable via any login). Locking
+    # every identity row for this user up front serializes concurrent unlinks on
+    # the same account against each other.
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                f"""
+                SELECT identity_id, provider, provider_subject
+                FROM "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
+                WHERE user_id = $1
+                FOR UPDATE
+                """,
+                int(user_id),
+            )
+            match = next(
+                (row for row in rows if row["provider"] == provider and row["provider_subject"] == provider_subject),
+                None,
+            )
+            if not match:
+                raise HTTPException(status_code=404, detail="Identity not found.")
+            if len(rows) <= 1:
+                raise HTTPException(status_code=400, detail="You cannot remove your last linked identity.")
 
-    identity_count = await pool.fetchval(
-        f"""
-        SELECT COUNT(*)
-        FROM "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
-        WHERE user_id = $1
-        """,
-        int(user_id),
-    )
-    if int(identity_count or 0) <= 1:
-        raise HTTPException(status_code=400, detail="You cannot remove your last linked identity.")
-
-    await pool.execute(
-        f"""
-        DELETE FROM "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
-        WHERE user_id = $1
-          AND provider = $2
-          AND provider_subject = $3
-        """,
-        int(user_id),
-        provider,
-        provider_subject,
-    )
-    await pool.execute(
-        f"""
-        WITH candidate AS (
-            SELECT identity_id
-            FROM "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
-            WHERE user_id = $1
-              AND provider = $2
-            ORDER BY linked_at ASC, identity_id ASC
-            LIMIT 1
-        )
-        UPDATE "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
-        SET is_primary = CASE WHEN identity_id = (SELECT identity_id FROM candidate) THEN TRUE ELSE FALSE END
-        WHERE user_id = $1
-          AND provider = $2
-        """,
-        int(user_id),
-        provider,
-    )
+            await conn.execute(
+                f"""
+                DELETE FROM "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
+                WHERE identity_id = $1
+                """,
+                match["identity_id"],
+            )
+            await conn.execute(
+                f"""
+                WITH candidate AS (
+                    SELECT identity_id
+                    FROM "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
+                    WHERE user_id = $1
+                      AND provider = $2
+                    ORDER BY linked_at ASC, identity_id ASC
+                    LIMIT 1
+                )
+                UPDATE "{config.HUB_POSTGRES_SCHEMA}".hub_auth_identities
+                SET is_primary = CASE WHEN identity_id = (SELECT identity_id FROM candidate) THEN TRUE ELSE FALSE END
+                WHERE user_id = $1
+                  AND provider = $2
+                """,
+                int(user_id),
+                provider,
+            )
     await _set_user_primary_fields(pool, user_id)
 
 
@@ -546,7 +685,7 @@ async def exchange_discord_code(code: str, redirect_uri: str) -> dict[str, Any]:
     }
 
 
-def build_discord_authorize_url(request: Request, *, intent: str) -> str:
+def build_discord_authorize_url(request: Request, *, state: str) -> str:
     if not config.HUB_DISCORD_CLIENT_ID:
         raise HTTPException(status_code=503, detail="Discord OAuth is not configured.")
     redirect_uri = provider_callback_url(request, "/api/auth/discord/callback")
@@ -556,20 +695,20 @@ def build_discord_authorize_url(request: Request, *, intent: str) -> str:
             "redirect_uri": redirect_uri,
             "response_type": "code",
             "scope": config.HUB_DISCORD_SCOPE,
-            "state": intent,
+            "state": state,
             "prompt": "consent",
         }
     )
 
 
-def build_steam_authorize_url(request: Request, *, intent: str) -> str:
+def build_steam_authorize_url(request: Request, *, state: str) -> str:
     callback_url = provider_callback_url(request, "/api/auth/steam/callback")
     base_url = str(request.base_url).rstrip("/")
     return config.HUB_STEAM_OPENID_URL + "?" + urlencode(
         {
             "openid.ns": "http://specs.openid.net/auth/2.0",
             "openid.mode": "checkid_setup",
-            "openid.return_to": append_query(callback_url, state=intent),
+            "openid.return_to": append_query(callback_url, state=state),
             "openid.realm": base_url,
             "openid.identity": "http://specs.openid.net/auth/2.0/identifier_select",
             "openid.claimed_id": "http://specs.openid.net/auth/2.0/identifier_select",
