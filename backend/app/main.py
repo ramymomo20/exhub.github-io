@@ -46,7 +46,10 @@ class LiveSyncBroker:
     async def broadcast(self, payload: dict[str, Any]) -> None:
         self.last_payload = payload
         stale: list[WebSocket] = []
-        for websocket in self.connections:
+        # Snapshot before iterating -- send_json() awaits, and a client can
+        # connect/disconnect (mutating self.connections) during that await,
+        # which raises "Set changed size during iteration" on the live set.
+        for websocket in list(self.connections):
             try:
                 await websocket.send_json(payload)
             except Exception:
